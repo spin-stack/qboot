@@ -1,0 +1,51 @@
+<!doctype html><html><head><meta charset="utf-8"><title>qboot boot path</title></head><body>
+<h1>qboot boot path</h1>
+<p>How qboot gets from CPU reset to a running Linux kernel. The image is a 64 KiB
+flat binary because <code>flat.lds</code> spans <code>1024K - 64K</code> to <code>1024K</code>; <code>meson.build</code> just
+<code>objcopy</code>s that into <code>bios.bin</code>. QEMU maps it at <code>0xf0000</code> and at <code>0xffff0000</code>.</p>
+<h2>1. Reset vector — <code>cstart.S</code></h2>
+<p>The CPU starts in real mode at <code>0xfffffff0</code>. <code>flat.lds</code> puts the <code>.resetvector</code>
+section there, and it is a single <code>jmp pm_entry</code>. <code>pm_entry</code> (in <code>.init</code>, the last
+128 bytes of the image) zeroes the segment registers, sets <code>sp = 0x7c00</code>, clears CR0.CD/NW and sets
+CR0.PE. It loads a GDT with flat code (<code>0x08</code>), flat data (<code>0x10</code>), 16-bit code at
+<code>0xf0000</code> (<code>0x18</code>) and 16-bit data (<code>0x20</code>), then <code>ljmp $8, $0xffff0000</code> to the
+image start, which is <code>main</code> (<code>.text.startup</code> is linked first).</p>
+<h2>2. BIOS stubs — <code>entry.S</code></h2>
+<p><code>entry.S</code> doesn't run at boot; it holds the <code>.code16gcc</code> handlers <code>main</code> installs:</p>
+<ul>
+<li><code>bios_intfake</code>: the default for every vector. It sets CF and returns</li>
+<li><code>bios_irq</code>: sends EOI to the PIC for IRQ vectors <code>0x08–0x0f</code> and <code>0x70–0x77</code></li>
+<li><code>bios_int10</code> / <code>bios_int15</code>: push a <code>struct biosregs</code> and call the C handlers</li>
+<li><code>bios32_entry</code> / <code>pcibios_entry</code>: the 32-bit BIOS32 and PCI BIOS services</li>
+</ul>
+<h2>3. <code>main()</code> — <code>main.c</code></h2>
+<ol>
+<li><code>setup_hw()</code> (<code>hwsetup.c</code>) detects i440FX or Q35, programs the PAM registers
+   so <code>0xc0000–0xfffff</code> is writable RAM, and copies ("shadows") the BIOS from
+   <code>0xffff0000</code> down to <code>0xf0000</code>. It also sets up the PIC.</li>
+<li><code>ljmp $0x8, $1f</code> moves execution to the shadow copy in the F-segment.
+   Globals become writable from here on.</li>
+<li><code>setup_mmconfig()</code> and <code>setup_pci()</code> set up PCIe ECAM and the PCI BARs.</li>
+<li><code>setup_idt()</code> fills the real-mode IVT at address 0 with the <code>entry.S</code> stubs.</li>
+<li><code>fw_cfg_setup()</code>, <code>extract_acpi()</code>, <code>extract_e820()</code>, <code>setup_mptable()</code> and
+   <code>extract_smbios()</code> read tables from QEMU's fw_cfg and build the memory map.</li>
+<li><code>boot_from_fwcfg()</code>. If it returns, <code>panic()</code>.</li>
+</ol>
+<h2>4. Choosing a kernel format — <code>fw_cfg.c</code></h2>
+<p><code>boot_from_fwcfg()</code> reads the kernel, setup and initrd sizes from fw_cfg, then
+loads the first 8 KiB of the setup header into <code>setup_addr</code> and calls
+<code>parse_bzimage()</code>. A bzImage (<code>HdrS</code> at <code>0x202</code>) continues below. An ELF goes to
+<code>boot_pvh_from_fw_cfg()</code>, which jumps to the PVH entry with <code>ebx = &amp;start_info</code>.
+Anything else goes to <code>boot_multiboot_from_fw_cfg()</code>.</p>
+<h2>5. Linux boot protocol — <code>linuxboot.c</code></h2>
+<p><code>parse_bzimage()</code> uses the protocol version to choose where the real-mode code,
+command line and protected-mode kernel go: low (<code>0x90000</code>/<code>0x10000</code>) or high
+(<code>0x10000</code>/<code>0x100000</code>). It caps <code>initrd_max</code> below <code>lowmem</code> and patches the
+header with the cmdline pointer, loader type <code>0xB0</code>, <code>CAN_USE_HEAP</code> and the
+initrd address and size. <code>boot_from_fwcfg()</code> then loads the rest of setup, the
+kernel, the cmdline and the initrd.</p>
+<p><code>boot_bzimage()</code> far-jumps to selector <code>0x18</code> at <code>pm16_boot_linux</code>, with
+<code>bx = setup_addr &gt;&gt; 4</code> and <code>dx = cmdline - setup - 16</code>. That trampoline loads
+16-bit data segments, clears CR0 to return to real mode, sets every segment to
+<code>bx</code> and <code>sp = dx</code>, then <code>lret</code>s to <code>(bx + 0x20):0</code>. That is the kernel's
+real-mode entry, and Linux takes over from there.</p></body></html>

@@ -45,3 +45,4 @@ TODO
 ====
 
 * Add the possibility to configure out PIC and PCI bridge initialization
+Boot notes: see the walk of spin#3421 (2026-12-21).
